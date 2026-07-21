@@ -1,0 +1,315 @@
+"""Telegram front-end: chat handlers, the live control panel, and permission buttons."""
+from __future__ import annotations
+
+import asyncio
+import html
+from pathlib import Path
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ParseMode
+from telegram.error import BadRequest
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+import claude_runner
+import config
+from state import PERMISSION_MODES, Session, SessionStore
+
+STORE = SessionStore()
+
+# Pending permission requests: approval_id -> Future resolved by a button tap.
+_pending: dict[str, asyncio.Future[str]] = {}
+_approval_counter = 0
+
+TG_LIMIT = 4000  # stay under Telegram's 4096-char hard cap
+APPROVAL_TIMEOUT_S = 300
+
+
+# --- auth ----------------------------------------------------------------------
+def _authorized(update: Update) -> bool:
+    user = update.effective_user
+    return config.is_authorized(user.id if user else None)
+
+
+async def _deny(update: Update) -> None:
+    if update.effective_message:
+        await update.effective_message.reply_text(
+            "⛔ Not authorized. Ask the bot owner to add your Telegram user ID."
+        )
+
+
+# --- control panel -------------------------------------------------------------
+def _panel_markup(session: Session) -> InlineKeyboardMarkup:
+    def mode_btn(mode: str) -> InlineKeyboardButton:
+        mark = "✅ " if session.permission_mode == mode else ""
+        return InlineKeyboardButton(f"{mark}{mode}", callback_data=f"set:mode:{mode}")
+
+    rows = [
+        [mode_btn(m) for m in PERMISSION_MODES],
+        [
+            InlineKeyboardButton("🆕 New session", callback_data="act:new"),
+            InlineKeyboardButton("🔄 Refresh", callback_data="act:refresh"),
+        ],
+    ]
+    return InlineKeyboardMarkup(rows)
+
+
+async def _send_panel(update: Update, session: Session) -> None:
+    text = "⚙️ *Control panel*\n\n" + session.summary()
+    msg = update.effective_message
+    if update.callback_query:
+        try:
+            await update.callback_query.edit_message_text(
+                text, parse_mode=ParseMode.MARKDOWN, reply_markup=_panel_markup(session)
+            )
+        except BadRequest:
+            pass
+    else:
+        await msg.reply_text(
+            text, parse_mode=ParseMode.MARKDOWN, reply_markup=_panel_markup(session)
+        )
+
+
+# --- commands ------------------------------------------------------------------
+async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return await _deny(update)
+    await update.effective_message.reply_text(
+        "🤖 *Claude remote control*\n\n"
+        "Send me any message and I'll run it through Claude Code in your project.\n\n"
+        "*Commands*\n"
+        "/settings – open the control panel\n"
+        "/cwd <path> – change the working directory\n"
+        "/model <name> – change the model\n"
+        "/new – start a fresh Claude session\n"
+        "/stop – interrupt the current run\n"
+        "/help – this message",
+        parse_mode=ParseMode.MARKDOWN,
+    )
+
+
+async def cmd_settings(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return await _deny(update)
+    await _send_panel(update, STORE.get(update.effective_chat.id))
+
+
+async def cmd_cwd(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return await _deny(update)
+    session = STORE.get(update.effective_chat.id)
+    if not ctx.args:
+        return await update.effective_message.reply_text(f"Current dir: {session.cwd}")
+    path = " ".join(ctx.args)
+    if not Path(path).is_dir():
+        return await update.effective_message.reply_text(f"⚠️ Not a directory: {path}")
+    session.cwd = str(Path(path).resolve())
+    await update.effective_message.reply_text(f"✅ Working dir set to:\n{session.cwd}")
+
+
+async def cmd_model(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return await _deny(update)
+    session = STORE.get(update.effective_chat.id)
+    if not ctx.args:
+        return await update.effective_message.reply_text(
+            f"Current model: {session.model or 'default'}"
+        )
+    session.model = ctx.args[0]
+    await update.effective_message.reply_text(f"✅ Model set to: {session.model}")
+
+
+async def cmd_new(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return await _deny(update)
+    STORE.reset(update.effective_chat.id)
+    await update.effective_message.reply_text("🆕 Started a fresh Claude session.")
+
+
+async def cmd_stop(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return await _deny(update)
+    ok = await claude_runner.interrupt(update.effective_chat.id)
+    await update.effective_message.reply_text(
+        "🛑 Interrupted." if ok else "Nothing is running."
+    )
+
+
+# --- callback queries (control panel + permission buttons) ---------------------
+async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return await update.callback_query.answer("Not authorized", show_alert=True)
+
+    query = update.callback_query
+    data = query.data or ""
+    session = STORE.get(update.effective_chat.id)
+
+    if data.startswith("perm:"):
+        _, approval_id, decision = data.split(":", 2)
+        fut = _pending.get(approval_id)
+        if fut and not fut.done():
+            fut.set_result(decision)
+        label = {"allow": "✅ Allowed", "deny": "⛔ Denied", "always": "✅ Always allowed"}
+        await query.answer(label.get(decision, "OK"))
+        try:
+            await query.edit_message_text(
+                (query.message.text or "") + f"\n\n→ {label.get(decision, decision)}"
+            )
+        except BadRequest:
+            pass
+        return
+
+    if data == "act:new":
+        STORE.reset(update.effective_chat.id)
+        await query.answer("New session")
+        return await _send_panel(update, STORE.get(update.effective_chat.id))
+
+    if data == "act:refresh":
+        await query.answer("Refreshed")
+        return await _send_panel(update, session)
+
+    if data.startswith("set:mode:"):
+        mode = data.split(":", 2)[2]
+        if mode in PERMISSION_MODES:
+            session.permission_mode = mode
+        await query.answer(f"Mode: {session.permission_mode}")
+        return await _send_panel(update, session)
+
+    await query.answer()
+
+
+# --- the permission bridge -----------------------------------------------------
+def _make_request_approval(app: Application, chat_id: int):
+    async def request_approval(tool_name, input_data, tool_use_id) -> str:
+        global _approval_counter
+        _approval_counter += 1
+        approval_id = str(_approval_counter)
+
+        loop = asyncio.get_event_loop()
+        fut: asyncio.Future[str] = loop.create_future()
+        _pending[approval_id] = fut
+
+        summary = input_data.get("_summary", "")
+        body = (
+            f"🔐 *Permission request*\n"
+            f"Tool: `{tool_name}`\n"
+        )
+        if summary:
+            body += f"```\n{summary}\n```"
+
+        keyboard = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("✅ Allow", callback_data=f"perm:{approval_id}:allow"),
+                    InlineKeyboardButton("⛔ Deny", callback_data=f"perm:{approval_id}:deny"),
+                ],
+                [InlineKeyboardButton(f"✅ Always allow {tool_name}", callback_data=f"perm:{approval_id}:always")],
+            ]
+        )
+        await app.bot.send_message(
+            chat_id, body, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard
+        )
+
+        try:
+            return await asyncio.wait_for(fut, timeout=APPROVAL_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            return "deny"
+        finally:
+            _pending.pop(approval_id, None)
+
+    return request_approval
+
+
+# --- streaming a run to Telegram ----------------------------------------------
+class _StreamRenderer:
+    """Edits one live message as Claude streams, chunking past Telegram's cap."""
+
+    def __init__(self, app: Application, chat_id: int) -> None:
+        self.app = app
+        self.chat_id = chat_id
+        self.buffer = ""
+        self.message_id: int | None = None
+
+    async def start(self) -> None:
+        msg = await self.app.bot.send_message(self.chat_id, "🤔 …")
+        self.message_id = msg.message_id
+
+    async def _flush(self) -> None:
+        text = self.buffer[-TG_LIMIT:] if len(self.buffer) > TG_LIMIT else self.buffer
+        try:
+            await self.app.bot.edit_message_text(
+                text or "…", chat_id=self.chat_id, message_id=self.message_id
+            )
+        except BadRequest:
+            pass  # "message is not modified" or transient — ignore
+
+    async def add_text(self, text: str) -> None:
+        self.buffer += text
+        if len(self.buffer) > TG_LIMIT:
+            # Finalize the current message and roll over to a fresh one.
+            await self._flush()
+            self.buffer = ""
+            msg = await self.app.bot.send_message(self.chat_id, "…")
+            self.message_id = msg.message_id
+        else:
+            await self._flush()
+
+    async def note(self, text: str) -> None:
+        await self.app.bot.send_message(self.chat_id, text)
+
+
+async def on_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return await _deny(update)
+
+    session = STORE.get(update.effective_chat.id)
+    if session.busy:
+        return await update.effective_message.reply_text(
+            "⏳ Still working on the previous message. /stop to interrupt."
+        )
+
+    prompt = update.effective_message.text or ""
+    session.busy = True
+    renderer = _StreamRenderer(ctx.application, session.chat_id)
+    await renderer.start()
+    request_approval = _make_request_approval(ctx.application, session.chat_id)
+
+    try:
+        async for event in claude_runner.run_query(session, prompt, request_approval):
+            if isinstance(event, claude_runner.TextEvent):
+                await renderer.add_text(event.text)
+            elif isinstance(event, claude_runner.ToolEvent):
+                summary = event.input.get("_summary", "")
+                tail = f" — `{summary}`" if summary else ""
+                await ctx.application.bot.send_message(
+                    session.chat_id,
+                    f"🔧 {event.name}{tail}",
+                    parse_mode=ParseMode.MARKDOWN,
+                )
+            elif isinstance(event, claude_runner.DoneEvent):
+                if event.cost_usd:
+                    await renderer.note(f"💰 ${event.cost_usd:.4f}")
+            elif isinstance(event, claude_runner.ErrorEvent):
+                await renderer.note(f"⚠️ {event.message}")
+    finally:
+        session.busy = False
+
+
+def build_application() -> Application:
+    app = Application.builder().token(config.TELEGRAM_BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_start))
+    app.add_handler(CommandHandler("settings", cmd_settings))
+    app.add_handler(CommandHandler("cwd", cmd_cwd))
+    app.add_handler(CommandHandler("model", cmd_model))
+    app.add_handler(CommandHandler("new", cmd_new))
+    app.add_handler(CommandHandler("stop", cmd_stop))
+    app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
+    return app

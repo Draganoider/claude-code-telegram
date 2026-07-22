@@ -59,7 +59,7 @@ Event = TextEvent | ToolEvent | DoneEvent | ErrorEvent
 _active_clients: dict[int, ClaudeSDKClient] = {}
 
 
-def _summarize_tool_input(tool_name: str, data: dict[str, Any]) -> str:
+def summarize_tool_input(tool_name: str, data: dict[str, Any]) -> str:
     """A short, human-readable one-liner describing a tool call."""
     if tool_name == "Bash":
         return str(data.get("command", ""))[:300]
@@ -121,7 +121,7 @@ async def run_query(
                             yield TextEvent(block.text)
                         elif isinstance(block, ToolUseBlock):
                             yield ToolEvent(
-                                block.name, {"_summary": _summarize_tool_input(block.name, block.input), **block.input}
+                                block.name, {"_summary": summarize_tool_input(block.name, block.input), **block.input}
                             )
                 elif isinstance(message, ResultMessage):
                     sid = getattr(message, "session_id", None)

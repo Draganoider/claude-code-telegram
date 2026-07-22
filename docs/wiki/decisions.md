@@ -31,8 +31,11 @@ We do NOT map our modes onto SDK permission modes. The SDK is always run in
 `setting_sources=[]` prevents filesystem settings from pre-approving tools behind
 the bot's back. All mode logic lives in our callback, reading the live `Session` —
 that's what makes modes switchable mid-run from Telegram.
-Known caveat: the SDK may auto-approve read-only tools (Read/Grep) before the
-callback; acceptable, since the default allowlist includes them anyway.
+Known caveat, CONFIRMED by direct probe (2026-07-22): the CLI auto-approves
+read-only operations — `Read`, and also **read-only Bash commands** (`ls`, `pwd`)
+— without ever calling `can_use_tool`. Only mutating calls (`Write`, `Edit`,
+dangerous Bash) reach the Telegram buttons. Acceptable; means a fully read-only
+run shows no permission cards even in `ask` mode.
 
 ## ADR-003 (2026-07-22): Fresh `ClaudeSDKClient` per message + `resume`
 Alternative was one long-lived client per chat. Fresh-client-per-message chosen

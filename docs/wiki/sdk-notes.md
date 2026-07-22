@@ -46,7 +46,10 @@ async def cb(tool_name: str, input_data: dict, context: ToolPermissionContext)
   `interrupt=True` aborts the whole turn.
 - `ToolPermissionContext` carries `tool_use_id`, `suggestions` (permission-rule
   suggestions), and display metadata (`title`, `description`).
-- Gotcha: read-only tools may be auto-approved without invoking the callback.
+- Gotcha (CONFIRMED 2026-07-22 by probe): read-only operations are auto-approved
+  *without* invoking the callback — `Read`, and read-only Bash commands (`ls`,
+  `pwd`). `Write` did invoke it. In `ask` mode a read-only run therefore shows
+  zero permission prompts; this is CLI behavior, not a bridge bug.
 
 ## SDK permission modes (for reference — we don't use most)
 

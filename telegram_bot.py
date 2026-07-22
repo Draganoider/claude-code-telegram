@@ -196,13 +196,15 @@ def _make_request_approval(app: Application, chat_id: int):
         fut: asyncio.Future[str] = loop.create_future()
         _pending[approval_id] = fut
 
-        summary = input_data.get("_summary", "")
+        # The raw SDK input has no _summary (that's only on ToolEvents) —
+        # summarize here so the card shows *what* is being approved.
+        summary = claude_runner.summarize_tool_input(tool_name, input_data)
         body = (
-            f"🔐 *Permission request*\n"
-            f"Tool: `{tool_name}`\n"
+            "🔐 <b>Permission request</b>\n"
+            f"Tool: <code>{html.escape(tool_name)}</code>\n"
         )
         if summary:
-            body += f"```\n{summary}\n```"
+            body += f"<pre>{html.escape(summary, quote=False)}</pre>"
 
         keyboard = InlineKeyboardMarkup(
             [
@@ -213,9 +215,15 @@ def _make_request_approval(app: Application, chat_id: int):
                 [InlineKeyboardButton(f"✅ Always allow {tool_name}", callback_data=f"perm:{approval_id}:always")],
             ]
         )
-        await app.bot.send_message(
-            chat_id, body, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard
-        )
+        try:
+            await app.bot.send_message(
+                chat_id, body, parse_mode=ParseMode.HTML, reply_markup=keyboard
+            )
+        except BadRequest:  # never strand the run waiting on a card that failed to send
+            await app.bot.send_message(
+                chat_id, f"🔐 Permission request\nTool: {tool_name}\n{summary}",
+                reply_markup=keyboard,
+            )
 
         try:
             return await asyncio.wait_for(fut, timeout=APPROVAL_TIMEOUT_S)
@@ -228,6 +236,37 @@ def _make_request_approval(app: Application, chat_id: int):
 
 
 # --- streaming a run to Telegram ----------------------------------------------
+class _Placeholder:
+    """The single '🤔 …' message sent at run start.
+
+    Whichever stream produces content first (tool status or text) *claims* it and
+    edits it in place — so the chat order matches the actual event order instead
+    of being fixed at run start. If nothing claims it (e.g. an immediate error),
+    it is deleted at the end of the run.
+    """
+
+    def __init__(self, app: Application, chat_id: int) -> None:
+        self.app = app
+        self.chat_id = chat_id
+        self.message_id: int | None = None
+
+    async def send(self) -> None:
+        msg = await self.app.bot.send_message(self.chat_id, "🤔 …")
+        self.message_id = msg.message_id
+
+    def claim(self) -> int | None:
+        mid, self.message_id = self.message_id, None
+        return mid
+
+    async def cleanup(self) -> None:
+        if self.message_id is not None:
+            try:
+                await self.app.bot.delete_message(self.chat_id, self.message_id)
+            except BadRequest:
+                pass
+            self.message_id = None
+
+
 class _StreamRenderer:
     """Edits one live message as Claude streams, chunking past Telegram's cap.
 
@@ -236,18 +275,19 @@ class _StreamRenderer:
     never die on a formatting problem.
     """
 
-    def __init__(self, app: Application, chat_id: int) -> None:
+    def __init__(self, app: Application, chat_id: int, placeholder: _Placeholder) -> None:
         self.app = app
         self.chat_id = chat_id
+        self.placeholder = placeholder
         self.buffer = ""
         self.message_id: int | None = None
 
-    async def start(self) -> None:
-        msg = await self.app.bot.send_message(self.chat_id, "🤔 …")
-        self.message_id = msg.message_id
-
-    async def _flush(self) -> None:
-        raw = self.buffer[-TG_LIMIT:] if len(self.buffer) > TG_LIMIT else self.buffer
+    async def _edit(self, raw: str) -> None:
+        if self.message_id is None:
+            self.message_id = self.placeholder.claim()
+            if self.message_id is None:
+                msg = await self.app.bot.send_message(self.chat_id, "…")
+                self.message_id = msg.message_id
         try:
             await self.app.bot.edit_message_text(
                 md_render.to_telegram_html(raw) or "…",
@@ -267,16 +307,20 @@ class _StreamRenderer:
 
     async def add_text(self, text: str) -> None:
         self.buffer += text
-        if len(self.buffer) > TG_LIMIT:
-            # Finalize the current message and roll over to a fresh one,
-            # re-opening an unclosed code fence in the new chunk.
-            fence = md_render.open_fence(self.buffer)
-            await self._flush()
-            self.buffer = f"```{fence}\n" if fence is not None else ""
-            msg = await self.app.bot.send_message(self.chat_id, "…")
-            self.message_id = msg.message_id
-        else:
-            await self._flush()
+        # One TextEvent can be arbitrarily large: split into as many full
+        # messages as needed (preferring newline boundaries), finalizing each
+        # and re-opening an unclosed code fence in the next chunk.
+        while len(self.buffer) > TG_LIMIT:
+            cut = self.buffer.rfind("\n", TG_LIMIT // 2, TG_LIMIT)
+            if cut == -1:
+                cut = TG_LIMIT
+            head, rest = self.buffer[:cut], self.buffer[cut:].lstrip("\n")
+            fence = md_render.open_fence(head)
+            await self._edit(head)
+            self.message_id = None  # next edit rolls over to a fresh message
+            self.buffer = (f"```{fence}\n" if fence is not None else "") + rest
+        if self.buffer:
+            await self._edit(self.buffer)
 
     async def note(self, text: str) -> None:
         await self.app.bot.send_message(self.chat_id, text)
@@ -291,9 +335,10 @@ class _ToolStatus:
 
     MAX_LINES = 25
 
-    def __init__(self, app: Application, chat_id: int) -> None:
+    def __init__(self, app: Application, chat_id: int, placeholder: _Placeholder) -> None:
         self.app = app
         self.chat_id = chat_id
+        self.placeholder = placeholder
         self.lines: list[str] = []
         self.hidden = 0  # lines trimmed once MAX_LINES is exceeded
         self.message_id: int | None = None
@@ -311,6 +356,8 @@ class _ToolStatus:
             self.lines.pop(0)
             self.hidden += 1
         try:
+            if self.message_id is None:
+                self.message_id = self.placeholder.claim()
             if self.message_id is None:
                 msg = await self.app.bot.send_message(
                     self.chat_id, self._text(), parse_mode=ParseMode.HTML
@@ -339,9 +386,10 @@ async def on_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     prompt = update.effective_message.text or ""
     session.busy = True
-    renderer = _StreamRenderer(ctx.application, session.chat_id)
-    await renderer.start()
-    tools = _ToolStatus(ctx.application, session.chat_id)
+    placeholder = _Placeholder(ctx.application, session.chat_id)
+    await placeholder.send()
+    renderer = _StreamRenderer(ctx.application, session.chat_id, placeholder)
+    tools = _ToolStatus(ctx.application, session.chat_id, placeholder)
     request_approval = _make_request_approval(ctx.application, session.chat_id)
 
     try:
@@ -357,6 +405,7 @@ async def on_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
                 await renderer.note(f"⚠️ {event.message}")
     finally:
         session.busy = False
+        await placeholder.cleanup()
 
 
 def build_application() -> Application:

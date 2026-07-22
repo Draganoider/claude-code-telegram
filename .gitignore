@@ -24,5 +24,5 @@ env/
 .DS_Store
 Thumbs.db
 
-# --- Claude local files ---
-.claude/
+# --- Claude local files (project skills & settings.json ARE committed) ---
+.claude/settings.local.json

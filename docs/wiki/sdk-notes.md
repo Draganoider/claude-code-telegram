@@ -58,6 +58,14 @@ async def cb(tool_name: str, input_data: dict, context: ToolPermissionContext)
 `list_sessions(directory=..., limit=...)`, `get_session_messages(id)`,
 `get_session_info(id)`, `rename_session(id, name)`, `tag_session(id, tag)`.
 
+## Gotchas seen in the field
+
+- **Invalid `cwd` → `CLIConnectionError: … [WinError 267] The directory name is
+  invalid`** (Windows). The SDK passes `cwd` straight to the subprocess spawn of the
+  CLI; a nonexistent directory fails only at query time with this opaque error.
+  Defense: `config.py` validates `DEFAULT_CWD` at startup, `/cwd` validates at the
+  handler. Anything else that sets `Session.cwd` must validate too.
+
 ## Auth
 
 The SDK reuses the `claude` CLI login on the machine. `ANTHROPIC_API_KEY` env var

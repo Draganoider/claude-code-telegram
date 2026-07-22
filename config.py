@@ -25,6 +25,13 @@ ALLOWED_USER_IDS: set[int] = {
 }
 
 DEFAULT_CWD: str = os.getenv("DEFAULT_CWD", str(Path.cwd())).strip()
+# Validate at startup: a bad cwd otherwise surfaces later as an opaque
+# subprocess error (WinError 267) when the SDK spawns the Claude CLI.
+if not Path(DEFAULT_CWD).is_dir():
+    raise SystemExit(
+        f"DEFAULT_CWD is not an existing directory: {DEFAULT_CWD!r}. Fix it in .env."
+    )
+DEFAULT_CWD = str(Path(DEFAULT_CWD).resolve())
 DEFAULT_MODEL: str | None = os.getenv("DEFAULT_MODEL", "").strip() or None
 DEFAULT_PERMISSION_MODE: str = os.getenv("DEFAULT_PERMISSION_MODE", "ask").strip().lower()
 

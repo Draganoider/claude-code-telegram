@@ -15,7 +15,7 @@ between `ask` / `allowlist` / `auto` modes mid-conversation.
 ```bash
 pip install -r requirements.txt   # deps: claude-agent-sdk, python-telegram-bot v21+, python-dotenv
 python main.py                    # run the bot (long-polling); needs a filled-in .env
-python -m py_compile config.py state.py claude_runner.py telegram_bot.py main.py  # syntax check
+python -m py_compile config.py state.py claude_runner.py telegram_bot.py main.py md_render.py  # syntax check
 
 # Import smoke test without a real token:
 TELEGRAM_BOT_TOKEN=dummy ALLOWED_USER_IDS=123 python -c "import telegram_bot; telegram_bot.build_application()"
@@ -60,8 +60,10 @@ sends inline Approve/Deny/Always buttons to Telegram and `await`s an
 - Our permission-mode vocabulary (`ask`/`allowlist`/`auto` in `state.PERMISSION_MODES`)
   is intentionally *not* the SDK's `PermissionMode` — all mode logic lives in our
   callback so it can be switched live from Telegram.
-- Streamed Claude output is sent **without** `parse_mode` (arbitrary markdown breaks
-  Telegram's parser); only bot-authored control messages use Markdown.
+- Streamed Claude output is converted to Telegram-HTML by **`md_render.py`** (we do
+  all escaping; raw model markdown is never fed to a parse mode — ADR-008), with a
+  plain-text fallback if Telegram rejects the entities. Bot-authored control
+  messages use Markdown.
 
 ## Project knowledge wiki
 

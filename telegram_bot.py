@@ -19,6 +19,7 @@ from telegram.ext import (
 
 import claude_runner
 import config
+import md_render
 from state import PERMISSION_MODES, Session, SessionStore
 
 STORE = SessionStore()
@@ -228,7 +229,12 @@ def _make_request_approval(app: Application, chat_id: int):
 
 # --- streaming a run to Telegram ----------------------------------------------
 class _StreamRenderer:
-    """Edits one live message as Claude streams, chunking past Telegram's cap."""
+    """Edits one live message as Claude streams, chunking past Telegram's cap.
+
+    Streamed markdown is converted to Telegram-HTML (md_render, ADR-008); if
+    Telegram still rejects the entities, we fall back to plain text — a run must
+    never die on a formatting problem.
+    """
 
     def __init__(self, app: Application, chat_id: int) -> None:
         self.app = app
@@ -241,20 +247,32 @@ class _StreamRenderer:
         self.message_id = msg.message_id
 
     async def _flush(self) -> None:
-        text = self.buffer[-TG_LIMIT:] if len(self.buffer) > TG_LIMIT else self.buffer
+        raw = self.buffer[-TG_LIMIT:] if len(self.buffer) > TG_LIMIT else self.buffer
         try:
             await self.app.bot.edit_message_text(
-                text or "…", chat_id=self.chat_id, message_id=self.message_id
+                md_render.to_telegram_html(raw) or "…",
+                chat_id=self.chat_id,
+                message_id=self.message_id,
+                parse_mode=ParseMode.HTML,
             )
-        except BadRequest:
-            pass  # "message is not modified" or transient — ignore
+        except BadRequest as exc:
+            if "not modified" in str(exc).lower():
+                return
+            try:  # converter produced something Telegram rejects — send plain
+                await self.app.bot.edit_message_text(
+                    raw or "…", chat_id=self.chat_id, message_id=self.message_id
+                )
+            except BadRequest:
+                pass
 
     async def add_text(self, text: str) -> None:
         self.buffer += text
         if len(self.buffer) > TG_LIMIT:
-            # Finalize the current message and roll over to a fresh one.
+            # Finalize the current message and roll over to a fresh one,
+            # re-opening an unclosed code fence in the new chunk.
+            fence = md_render.open_fence(self.buffer)
             await self._flush()
-            self.buffer = ""
+            self.buffer = f"```{fence}\n" if fence is not None else ""
             msg = await self.app.bot.send_message(self.chat_id, "…")
             self.message_id = msg.message_id
         else:
@@ -262,6 +280,51 @@ class _StreamRenderer:
 
     async def note(self, text: str) -> None:
         await self.app.bot.send_message(self.chat_id, text)
+
+
+class _ToolStatus:
+    """One status message per run listing tool calls, edited in place.
+
+    Replaces the old one-message-per-tool-call spam: a 20-tool run produces a
+    single notification instead of 20.
+    """
+
+    MAX_LINES = 25
+
+    def __init__(self, app: Application, chat_id: int) -> None:
+        self.app = app
+        self.chat_id = chat_id
+        self.lines: list[str] = []
+        self.hidden = 0  # lines trimmed once MAX_LINES is exceeded
+        self.message_id: int | None = None
+
+    def _text(self) -> str:
+        head = f"🔧 <b>Tools</b> ({len(self.lines) + self.hidden})\n"
+        if self.hidden:
+            head += f"… {self.hidden} earlier\n"
+        return head + "\n".join(self.lines)
+
+    async def add(self, name: str, summary: str) -> None:
+        detail = f" — <code>{html.escape(summary[:150], quote=False)}</code>" if summary else ""
+        self.lines.append(f"{name}{detail}")
+        if len(self.lines) > self.MAX_LINES:
+            self.lines.pop(0)
+            self.hidden += 1
+        try:
+            if self.message_id is None:
+                msg = await self.app.bot.send_message(
+                    self.chat_id, self._text(), parse_mode=ParseMode.HTML
+                )
+                self.message_id = msg.message_id
+            else:
+                await self.app.bot.edit_message_text(
+                    self._text(),
+                    chat_id=self.chat_id,
+                    message_id=self.message_id,
+                    parse_mode=ParseMode.HTML,
+                )
+        except BadRequest:
+            pass  # never let a status-display hiccup kill the run
 
 
 async def on_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -278,6 +341,7 @@ async def on_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     session.busy = True
     renderer = _StreamRenderer(ctx.application, session.chat_id)
     await renderer.start()
+    tools = _ToolStatus(ctx.application, session.chat_id)
     request_approval = _make_request_approval(ctx.application, session.chat_id)
 
     try:
@@ -285,13 +349,7 @@ async def on_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             if isinstance(event, claude_runner.TextEvent):
                 await renderer.add_text(event.text)
             elif isinstance(event, claude_runner.ToolEvent):
-                summary = event.input.get("_summary", "")
-                tail = f" — `{summary}`" if summary else ""
-                await ctx.application.bot.send_message(
-                    session.chat_id,
-                    f"🔧 {event.name}{tail}",
-                    parse_mode=ParseMode.MARKDOWN,
-                )
+                await tools.add(event.name, event.input.get("_summary", ""))
             elif isinstance(event, claude_runner.DoneEvent):
                 if event.cost_usd:
                     await renderer.note(f"💰 ${event.cost_usd:.4f}")

@@ -24,10 +24,18 @@ Verified against `python-telegram-bot` **22.8** (2026-07-22).
   `can_use_tool` callback can be resolved from a `CallbackQueryHandler`. This is
   the foundation of the approval bridge.
 
-## Markdown pitfalls
+## Parse modes
 
 - `ParseMode.MARKDOWN` throws `BadRequest` on unbalanced `*`/`_`/backticks.
-  Never apply a parse mode to model-generated text (ADR-005).
+  Never feed raw model-generated text to any parse mode.
+- `ParseMode.HTML` is the safe target for model output *if we do the escaping*
+  (ADR-008, `md_render.py`). Supported tags: `<b> <i> <u> <s> <code> <pre>
+  <pre><code class="language-x"> <a href> <blockquote> <blockquote expandable>
+  <tg-spoiler>`. No headings/lists/tables — map them (heading→bold, list→`•`).
+  `&`, `<`, `>` must be escaped everywhere outside tags.
+- The 4096-char limit counts *visible* chars after parsing — tags and entity
+  escapes don't count, so length-checking the raw markdown buffer is a safe
+  approximation.
 - `httpx` logs every polling request at INFO — silenced in `main.py`.
 
 ## Ops

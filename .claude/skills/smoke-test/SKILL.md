@@ -9,7 +9,7 @@ No test suite exists yet; this is the fastest correctness gate. Run from the rep
 root (Bash tool):
 
 ```bash
-python -m py_compile config.py state.py claude_runner.py telegram_bot.py main.py \
+python -m py_compile config.py state.py claude_runner.py telegram_bot.py main.py md_render.py \
   && TELEGRAM_BOT_TOKEN=dummy ALLOWED_USER_IDS=123 python -c "
 import telegram_bot
 app = telegram_bot.build_application()

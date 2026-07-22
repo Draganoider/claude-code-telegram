@@ -2,6 +2,15 @@
 
 Newest first. Record: context → decision → consequences. Date every entry.
 
+## ADR-008 (2026-07-22): Convert streamed output to Telegram-HTML ourselves (supersedes ADR-005)
+Plain-text streaming was safe but ugly. Instead of trusting Claude's markdown
+(ADR-005's rejected option), `md_render.to_telegram_html()` converts it: every
+character is escaped by *us*, and only Telegram-supported tags are emitted, so the
+entity parser can't be broken by model output. `_StreamRenderer._flush` still falls
+back to plain text if Telegram rejects the HTML — a run must never die on
+formatting. Same session also collapsed per-tool-call messages into one edited
+`_ToolStatus` message per run.
+
 ## ADR-007 (2026-07-22): Long-polling, not webhooks
 Single-user bot on a home machine with no public endpoint. `run_polling` needs zero
 infra. Revisit (→ webhooks) only for always-on hosting.
@@ -10,7 +19,7 @@ infra. Revisit (→ webhooks) only for always-on hosting.
 The bot is an RCE surface. An unset allowlist must be a startup error, not a warning
 — `config.py` raises `SystemExit`. Never soften this.
 
-## ADR-005 (2026-07-22): Stream Claude output without `parse_mode`
+## ADR-005 (2026-07-22): Stream Claude output without `parse_mode` — SUPERSEDED by ADR-008
 Claude's output contains arbitrary markdown that regularly breaks Telegram's
 Markdown/MarkdownV2 entity parser (unbalanced `*`, `_`, backticks). Streamed content
 goes as plain text; only bot-authored control messages (panel, permission prompts,
